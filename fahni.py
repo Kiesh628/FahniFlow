@@ -11,6 +11,10 @@ import subprocess
 import platform
 import ctypes
 from datetime import datetime
+import urllib3
+
+# Disable warnings for verify=False
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 SETTINGS_FILE = "fahniflow_settings.json"
 LOGIN_INTERVALS = [5, 10, 15, 30, 45, 60, 120, 180, 360, 480, 720, 1440]
@@ -110,49 +114,100 @@ def loop_auto_login(icon, update_ui_callback):
             if not app_running: break
             time.sleep(1)
 
+# --- FIXED LOGIN LOGIC START ---
 def perform_login_logic(username, password, icon, update_ui_callback, is_auto=False):
     login_url = "https://netaccess.iitm.ac.in/login"
-    approval_url = "https://netaccess.iitm.ac.in/approve"
+    approve_url = "https://netaccess.iitm.ac.in/approve"
     
     msg, col = "", ""
 
-    try:
-        login_response = requests.post(login_url, data={'username': username, 'password': password})
-        auth_cookies = login_response.cookies
+    # Standard headers + Origin/Referer to mimic browser behavior
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        'Origin': 'https://netaccess.iitm.ac.in',
+        'Referer': 'https://netaccess.iitm.ac.in/login'
+    }
 
-        if "dashboard" in login_response.url:
-            approval_response = requests.post(approval_url, data={'duration': '2', 'approve': 'Approve'}, cookies=auth_cookies)
-            
-            if approval_response.status_code == 200:
-                msg = f'Login Approved at {datetime.now().strftime("%I:%M:%S %p")}'
-                col = 'green'
+    try:
+        session = requests.Session()
+        session.headers.update(headers)
+        
+        # 1. INITIALIZE SESSION (GET) - Critical for cookies
+        try:
+            session.get(login_url, verify=False, timeout=5)
+        except Exception:
+            # If we can't even reach the login page, check if we already have internet
+            if check_ping():
+                msg = "Already Online."
+                col = "green"
+                if update_ui_callback: update_ui_callback(msg, col)
+                return
             else:
-                msg = f'Authorization failed at {datetime.now().strftime("%I:%M:%S %p")}. Code: {approval_response.status_code}'
-                col = 'orange'
-                if not is_auto or settings["enable_notifications"]:
-                    send_notification(icon, "Login Error", msg)
-        else:
-            msg = "Authentication failed. Please check your credentials."
-            col = 'red'
+                raise Exception("Cannot reach Netaccess Login Page")
+
+        # 2. LOGIN REQUEST (POST)
+        # Updated keys to match your screenshot: username, password
+        login_payload = {
+            'username': username, 
+            'password': password
+        }
+        
+        response_login = session.post(login_url, data=login_payload, verify=False)
+
+        # Check if we got redirected to dashboard (Login Success)
+        if "/dashboard" in response_login.url or response_login.status_code == 200:
             
-            ping_status = check_ping()
-            if not ping_status:
-                send_notification(icon, "CRITICAL ALERT", "College Wifi is DOWN. Login failed and Ping failed.")
-            elif not is_auto or settings["enable_notifications"]:
-                send_notification(icon, "Login Failed", "Credentials rejected, but internet is reachable.")
+            # 3. GET APPROVE PAGE (Warm up state)
+            session.get(approve_url, verify=False)
+
+            # 4. APPROVE REQUEST (POST)
+            # Added 'approveBtn' and correct duration
+            approve_payload = {
+                'duration': '2', # 2 = One Day
+                'approveBtn': 'Authorize'
+            }
+            
+            response_approve = session.post(approve_url, data=approve_payload, verify=False)
+            
+            timestamp = datetime.now().strftime("%I:%M:%S %p")
+
+            # Check for success in URL or Text
+            if "approved" in response_approve.url or "approved" in response_approve.text:
+                 msg = f"Login Approved at {timestamp}"
+                 col = 'green'
+                 # Optional: Send notification only if it was an auto-reconnect
+                 if is_auto and settings["enable_notifications"]:
+                     send_notification(icon, "Reconnected", msg)
+            else:
+                 msg = f"Login OK, Approval stuck. URL: {response_approve.url}"
+                 col = 'orange'
+                 if not is_auto or settings["enable_notifications"]:
+                    send_notification(icon, "Login Issue", msg)
+        
+        elif "Invalid" in response_login.text:
+            msg = "Login Failed: Invalid Username/Password"
+            col = 'red'
+            if not is_auto:
+                send_notification(icon, "Auth Error", msg)
+        else:
+            msg = f"Unknown Login Status. URL: {response_login.url}"
+            col = 'orange'
 
     except Exception as e:
-        msg = f"Network Error: {str(e)}"
+        msg = f"Error: {str(e)}"
         col = 'red'
         
+        # Only check ping if explicit failure
         ping_status = check_ping()
         if not ping_status:
-            send_notification(icon, "CRITICAL ALERT", "College Wifi is DOWN. Network error and Ping failed.")
+             # Only notify periodically or on manual attempt to avoid spamming
+             pass 
         elif not is_auto or settings["enable_notifications"]:
             send_notification(icon, "Network Error", str(e))
 
     if update_ui_callback:
         update_ui_callback(msg, col)
+# --- FIXED LOGIN LOGIC END ---
 
 def create_window(icon_ref):
     root = tk.Tk()
@@ -243,13 +298,13 @@ def create_window(icon_ref):
         )
         t.start()
 
-    tk.Label(login_frame, text="Enter Netacess credentials:", font=("Arial", 10)).pack(pady=(20, 5))
+    tk.Label(login_frame, text="Enter Netaccess credentials:", font=("Arial", 10)).pack(pady=(20, 5))
     
     status_label = tk.Label(login_frame, text="WiFi Status: Checking...", font=("Arial", 9, "bold"), fg="grey")
     status_label.pack(pady=(0, 10))
 
     tk.Entry(login_frame, textvariable=var_username, width=30).pack(pady=5)
-    tk.Entry(login_frame, textvariable=var_password, width=30).pack(pady=5)
+    tk.Entry(login_frame, show="*", textvariable=var_password, width=30).pack(pady=5)
 
     submit_btn = tk.Button(login_frame, text="Connect Now", command=connect_manual)
     submit_btn.pack(pady=5)
